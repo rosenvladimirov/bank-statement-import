@@ -3,8 +3,12 @@
 """Generic parser for MT940 files, base for customized versions per bank."""
 
 import re
+import codecs
 import logging
+from chardet.universaldetector import UniversalDetector
 from datetime import datetime
+
+_logger = logging.getLogger(__name__)
 
 
 def str2amount(sign, amount_str):
@@ -118,8 +122,8 @@ class MT940(object):
         if not bool(re.match(self.header_regex, line)):
             raise ValueError(
                 'File starting with %s does not seem to be a'
-                ' valid %s MT940 format bank statement.' %
-                (line[:12], self.mt940_type)
+                ' valid %s(%s:%s) MT940 format bank statement.' %
+                (line[:12], self.mt940_type, self.header_regex, re.match(self.header_regex, line))
             )
 
     def is_mt940_statement(self, line):
@@ -133,6 +137,7 @@ class MT940(object):
 
     def pre_process_data(self, data):
         matches = []
+        _logger.debug("Base preprocess test %s" % data)
         self.is_mt940(line=data)
         data = data.replace(
             '-}', '}').replace('}{', '}\r\n{').replace('\r\n', '\n')
@@ -149,7 +154,22 @@ class MT940(object):
 
     def parse(self, data, header_lines=None):
         """Parse mt940 bank statement file contents."""
-        data = data.decode()
+        #def detect_by_bom(data):
+        #    for enc,boms in \
+        #            ('utf-8-sig', (codecs.BOM_UTF8,)),\
+        #            ('utf-16', (codecs.BOM_UTF16_LE,codecs.BOM_UTF16_BE)),\
+        #            ('utf-32', (codecs.BOM_UTF32_LE,codecs.BOM_UTF32_BE)):
+        #        if any(bom for bom in boms if data[:3] == bom): return enc
+        #    return 'utf-8'
+
+        #_logger.info("Data xx %s:%s" % (data, detect_by_bom(data)))
+        detector = UniversalDetector()
+        detector.reset()
+        detector.feed(data)
+        detector.close()
+        encoding = detector.result['encoding']
+        _logger.info("ENCODING %s" % encoding)
+        data = data.decode(encoding)
         matches = self.pre_process_data(data)
         for match in matches:
             self.is_mt940_statement(line=match)
@@ -163,6 +183,7 @@ class MT940(object):
                         self.handle_header(line, iterator,
                                            header_lines=header_lines)
                     line = next(iterator)
+                    #_logger.info("LINE %s:%s" % (line, self.current_statement))
                     if not self.is_tag(line) and not self.is_footer(line):
                         record_line = self.add_record_line(line, record_line)
                         continue
@@ -181,6 +202,7 @@ class MT940(object):
                     record_line = ''
                 self.statements.append(self.current_statement)
                 self.current_statement = None
+        _logger.debug("RETURN %s:%s:%s" % (self.currency_code, self.account_number, self.statements))
         return self.currency_code, self.account_number, self.statements
 
     def add_record_line(self, line, record_line):
@@ -224,8 +246,13 @@ class MT940(object):
             return
         handler = getattr(self, 'handle_tag_%s' % tag)
         handler(line[tag_match.end():])
+        _logger.info("TAG %s=>%s::%s" % (tag, getattr(self, 'handle_tag_%s' % tag), line[tag_match.end():]))
 
     def handle_tag_20(self, data):
+        """Contains unique ? message ID"""
+        pass
+
+    def handle_tag_21(self, data):
         """Contains unique ? message ID"""
         pass
 
@@ -257,10 +284,16 @@ class MT940(object):
         """get transaction values"""
         self.current_statement['transactions'].append({})
         self.current_transaction = self.current_statement['transactions'][-1]
-        self.current_transaction['date'] = datetime.strptime(
-            data[:6],
-            '%y%m%d'
-        )
+        try:
+            self.current_transaction['date'] = datetime.strptime(
+                data[:2]+data[6:10],
+                '%y%m%d'
+            )
+        except:
+            self.current_transaction['date'] = datetime.strptime(
+                data[:6],
+                '%y%m%d'
+            )
 
     def handle_tag_62F(self, data):
         """Get ending balance, statement date and id.
@@ -289,6 +322,7 @@ class MT940(object):
         # record.
         statement_name = self.current_statement['name'] or ''
         test_empty_id = re.sub(r'[\s0]', '', statement_name)
+        _logger.info("LAST CHECK %s==>%s" % (statement_name, self.account_number))
         is_account_number = statement_name.startswith(self.account_number)
         if not test_empty_id or is_account_number:
             self.current_statement['name'] = '%s-%s' % (
